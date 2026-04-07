@@ -1,0 +1,19 @@
+# Xcode build products
+SleepController/DerivedData/
+SleepController/*.xcodeproj/xcuserdata/
+SleepController/*.xcworkspace/xcuserdata/
+/tmp/bedremote_build/
+
+# macOS
+.DS_Store
+**/.DS_Store
+
+# Swift Package Manager
+.build/
+*.resolved
+
+# CocoaPods (not used, but just in case)
+Pods/
+
+# Xcode environment overrides
+*.xcconfig.user
