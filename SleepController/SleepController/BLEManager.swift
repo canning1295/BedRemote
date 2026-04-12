@@ -66,6 +66,11 @@ struct FineTuneMatrix: Codable, Equatable {
     var bucketDurations: [Int: [Int: Int]] = [:]
 }
 
+struct FirmnessCalibration: Codable, Equatable {
+    var offset: Double = 0
+    var lastRequested: Int? = nil
+}
+
 enum MotionCalibrationAxis: String, CaseIterable, Identifiable, Codable {
     case leftHead
     case rightHead
@@ -79,13 +84,17 @@ struct BedProfile: Codable, Equatable {
     var leftSideName: String = "Left"
     var rightSideName: String = "Right"
     var bedType: BedType = .flexTop
+    var preferredUserSide: BedSide = .left
     var customPresets: [CustomPreset] = []
     var presetPositions: [String: PresetPositions] = [:]
+    var commandNotes: [String: String] = [:]
     var motionRates: [String: Double] = [:]
     var motionLeadTimes: [String: Double] = [:]
     var motionCalibrationSamples: [String: [MotionCalibrationSample]] = [:]
     var motionCalibrationFits: [String: MotionCalibrationFit] = [:]
     var fineTuneMatrices: [String: FineTuneMatrix] = [:]
+    var leftFirmnessCalibration: FirmnessCalibration = FirmnessCalibration()
+    var rightFirmnessCalibration: FirmnessCalibration = FirmnessCalibration()
 }
 
 // MARK: - Bed Type
@@ -163,6 +172,9 @@ final class BLEManager: NSObject, ObservableObject {
         didSet { persistCurrentProfile() }
     }
     @Published var rightSideName: String {
+        didSet { persistCurrentProfile() }
+    }
+    @Published var preferredUserSide: BedSide {
         didSet { persistCurrentProfile() }
     }
     // Bed type
@@ -253,6 +265,7 @@ final class BLEManager: NSObject, ObservableObject {
     private var refreshTask: Task<Void, Never>?
     private var refreshSuspensionCount: Int = 0
     private var nudgeTask: Task<Void, Never>?
+    private var manualHoldWatchdogTask: Task<Void, Never>?
     private var calibrationTask: Task<Void, Never>?
     private var cloudSyncTask: Task<Void, Never>?
     private var cloudRefreshTask: Task<Void, Never>?
@@ -266,6 +279,10 @@ final class BLEManager: NSObject, ObservableObject {
     private var lastFoundationStatusPayload: [UInt8] = []
     private var lastFoundationStatusSnapshot: (Int, Int, Int, Int)?
     private var foundationStatusGeneration: UInt64 = 0
+    private var lastManualHoldHeartbeatAt = Date.distantPast
+    private var recentFirmnessSamples: [BedSide: [Int]] = [:]
+    private var firmnessCandidateBySide: [BedSide: Int] = [:]
+    private var firmnessCandidateCountBySide: [BedSide: Int] = [:]
     private var lastControlInteractionAt = Date()
     private let cloudSyncStore = CloudKitSharedSettingsStore()
     private let sharedControlDeviceID: String
@@ -343,9 +360,11 @@ final class BLEManager: NSObject, ObservableObject {
         savedBedDisplayName = initialProfile.displayName
         leftSideName = initialProfile.leftSideName
         rightSideName = initialProfile.rightSideName
+        preferredUserSide = initialProfile.preferredUserSide
         bedType = initialProfile.bedType
         customPresets = initialProfile.customPresets
         presetPositions = initialProfile.presetPositions
+        commandNotes = initialProfile.commandNotes
         super.init()
         restorePositions()
         centralManager = CBCentralManager(delegate: self, queue: nil)
@@ -643,6 +662,9 @@ final class BLEManager: NSObject, ObservableObject {
     @Published var presetPositions: [String: PresetPositions] = [:] {
         didSet { persistCurrentProfile() }
     }
+    @Published var commandNotes: [String: String] = [:] {
+        didSet { persistCurrentProfile() }
+    }
 
     func defaultPositions(for preset: BedPreset) -> PresetPositions {
         PresetPositions(
@@ -716,6 +738,39 @@ final class BLEManager: NSObject, ObservableObject {
         return nil
     }
 
+    var storedBedDisplayName: String {
+        let trimmedCurrent = savedBedDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCurrent.isEmpty {
+            return trimmedCurrent
+        }
+
+        if let key = currentProfileKey(),
+           let profile = bedProfiles[key] {
+            let name = profile.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty {
+                return name
+            }
+        }
+
+        if let macKey = Self.profileKey(savedBedMAC: savedBedMAC, savedBedID: nil),
+           let profile = bedProfiles[macKey] {
+            let name = profile.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty {
+                return name
+            }
+        }
+
+        if let idKey = Self.profileKey(savedBedMAC: "", savedBedID: savedBedID),
+           let profile = bedProfiles[idKey] {
+            let name = profile.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty {
+                return name
+            }
+        }
+
+        return ""
+    }
+
     var availableCalibrationAxes: [MotionCalibrationAxis] {
         bedType.usesSplitHeadLayout ? [.leftHead, .rightHead, .sharedFoot] : [.sharedFoot]
     }
@@ -728,6 +783,117 @@ final class BLEManager: NSObject, ObservableObject {
             return "\(rightSideName) Head"
         case .sharedFoot:
             return "Shared Foot"
+        }
+    }
+
+    func preferredSideOrder() -> [BedSide] {
+        preferredUserSide == .left ? [.left, .right] : [.right, .left]
+    }
+
+    func noteManualHoldHeartbeat() {
+        lastManualHoldHeartbeatAt = Date()
+    }
+
+    private func roundedSleepNumber(_ value: Int) -> Int {
+        let clamped = max(5, min(100, value))
+        let rounded = Int((Double(clamped) / 5.0).rounded()) * 5
+        return max(5, min(100, rounded))
+    }
+
+    private func firmnessCalibration(for side: BedSide) -> FirmnessCalibration {
+        guard let key = currentProfileKey() else { return FirmnessCalibration() }
+        let profile = profileSeed(for: key)
+        return side == .left ? profile.leftFirmnessCalibration : profile.rightFirmnessCalibration
+    }
+
+    private func updateFirmnessCalibration(for side: BedSide, scheduleCloudSync: Bool = true, _ update: (inout FirmnessCalibration) -> Void) {
+        guard let key = currentProfileKey() else { return }
+        var profile = profileSeed(for: key)
+        if side == .left {
+            update(&profile.leftFirmnessCalibration)
+        } else {
+            update(&profile.rightFirmnessCalibration)
+        }
+        bedProfiles[key] = profile
+        saveBedProfiles(scheduleCloudSync: scheduleCloudSync)
+    }
+
+    private func currentDisplayedFirmness(for side: BedSide) -> Int {
+        side == .left ? bedStatus.leftFirmness : bedStatus.rightFirmness
+    }
+
+    private func applyDisplayedFirmness(_ value: Int, for side: BedSide) {
+        if side == .left {
+            bedStatus.leftFirmness = value
+        } else {
+            bedStatus.rightFirmness = value
+        }
+    }
+
+    private func stabilizedFirmness(raw: Int, side: BedSide, pumping: Bool) -> Int {
+        var samples = recentFirmnessSamples[side, default: []]
+        samples.append(raw)
+        if samples.count > 7 {
+            samples.removeFirst(samples.count - 7)
+        }
+        recentFirmnessSamples[side] = samples
+
+        let sortedSamples = samples.sorted()
+        let medianRaw = sortedSamples[sortedSamples.count / 2]
+        let calibration = firmnessCalibration(for: side)
+        let corrected = roundedSleepNumber(Int((Double(medianRaw) + calibration.offset).rounded()))
+        let current = currentDisplayedFirmness(for: side)
+        let anchored = calibration.lastRequested.map(roundedSleepNumber)
+
+        if pumping, let anchored {
+            firmnessCandidateBySide[side] = nil
+            firmnessCandidateCountBySide[side] = 0
+            return anchored
+        }
+
+        let baseline = anchored ?? (current > 0 ? current : corrected)
+        let difference = abs(corrected - baseline)
+
+        if difference <= 5 {
+            firmnessCandidateBySide[side] = nil
+            firmnessCandidateCountBySide[side] = 0
+            return baseline
+        }
+
+        if firmnessCandidateBySide[side] == corrected {
+            firmnessCandidateCountBySide[side, default: 0] += 1
+        } else {
+            firmnessCandidateBySide[side] = corrected
+            firmnessCandidateCountBySide[side] = 1
+        }
+
+        let threshold = difference >= 10 ? 3 : 5
+        if firmnessCandidateCountBySide[side, default: 0] >= threshold {
+            updateFirmnessCalibration(for: side, scheduleCloudSync: false) { calibration in
+                calibration.lastRequested = corrected
+            }
+            firmnessCandidateBySide[side] = nil
+            firmnessCandidateCountBySide[side] = 0
+            return corrected
+        }
+
+        return baseline
+    }
+
+    private func startManualHoldWatchdog(sessionID: UInt64) {
+        manualHoldWatchdogTask?.cancel()
+        lastManualHoldHeartbeatAt = Date()
+        manualHoldWatchdogTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { break }
+                guard self.nudgeSessionID == sessionID, self.nudgeTask != nil else { break }
+                if Date().timeIntervalSince(self.lastManualHoldHeartbeatAt) > 0.65 {
+                    log.warning("Manual hold heartbeat expired; forcing nudge stop")
+                    await self.stopNudge()
+                    break
+                }
+            }
         }
     }
 
@@ -832,6 +998,7 @@ final class BLEManager: NSObject, ObservableObject {
             leftSideName: leftName,
             rightSideName: rightName,
             bedType: bedType,
+            preferredUserSide: .left,
             customPresets: customPresets,
             presetPositions: presetPositions,
             motionRates: motionRates
@@ -844,13 +1011,17 @@ final class BLEManager: NSObject, ObservableObject {
             leftSideName: leftSideName,
             rightSideName: rightSideName,
             bedType: bedType,
+            preferredUserSide: preferredUserSide,
             customPresets: customPresets,
             presetPositions: presetPositions,
+            commandNotes: commandNotes,
             motionRates: bedProfiles[key]?.motionRates ?? [:],
             motionLeadTimes: bedProfiles[key]?.motionLeadTimes ?? [:],
             motionCalibrationSamples: bedProfiles[key]?.motionCalibrationSamples ?? [:],
             motionCalibrationFits: bedProfiles[key]?.motionCalibrationFits ?? [:],
-            fineTuneMatrices: bedProfiles[key]?.fineTuneMatrices ?? [:]
+            fineTuneMatrices: bedProfiles[key]?.fineTuneMatrices ?? [:],
+            leftFirmnessCalibration: bedProfiles[key]?.leftFirmnessCalibration ?? FirmnessCalibration(),
+            rightFirmnessCalibration: bedProfiles[key]?.rightFirmnessCalibration ?? FirmnessCalibration()
         )
     }
 
@@ -877,13 +1048,17 @@ final class BLEManager: NSObject, ObservableObject {
             leftSideName: leftSideName,
             rightSideName: rightSideName,
             bedType: bedType,
+            preferredUserSide: preferredUserSide,
             customPresets: customPresets,
             presetPositions: presetPositions,
+            commandNotes: commandNotes,
             motionRates: existingProfile.motionRates,
             motionLeadTimes: existingProfile.motionLeadTimes,
             motionCalibrationSamples: existingProfile.motionCalibrationSamples,
             motionCalibrationFits: existingProfile.motionCalibrationFits,
-            fineTuneMatrices: existingProfile.fineTuneMatrices
+            fineTuneMatrices: existingProfile.fineTuneMatrices,
+            leftFirmnessCalibration: existingProfile.leftFirmnessCalibration,
+            rightFirmnessCalibration: existingProfile.rightFirmnessCalibration
         )
         saveBedProfiles()
     }
@@ -894,9 +1069,11 @@ final class BLEManager: NSObject, ObservableObject {
         savedBedDisplayName = profile.displayName
         leftSideName = profile.leftSideName
         rightSideName = profile.rightSideName
+        preferredUserSide = profile.preferredUserSide
         bedType = profile.bedType
         customPresets = profile.customPresets
         presetPositions = profile.presetPositions
+        commandNotes = profile.commandNotes
     }
 
     private func loadCurrentProfile() {
@@ -972,7 +1149,7 @@ final class BLEManager: NSObject, ObservableObject {
 
     private func updateBedNavigationTitle() {
         guard connectingTitleTask == nil else { return }
-        let trimmedName = savedBedDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = storedBedDisplayName
         bedNavigationTitle = trimmedName.isEmpty ? "Sleep Controller" : trimmedName
     }
 
@@ -1421,7 +1598,23 @@ final class BLEManager: NSObject, ObservableObject {
         return Array(Set(scopes))
     }
 
+    private func customPresetControlScopes(_ preset: CustomPreset, side: BedSide) -> [SharedControlScope] {
+        var scopes: [SharedControlScope] = [airControlScope(for: side)]
+
+        if bedType == .splitKing {
+            scopes.append(foundationControlScope(for: side))
+        } else if bedType.usesSplitHeadLayout {
+            scopes.append(foundationControlScope(for: side))
+        }
+
+        _ = preset
+        return Array(Set(scopes))
+    }
+
     private func builtInPresetControlScopes(_ preset: BedPreset, side: BedSide?) -> [SharedControlScope] {
+        if let side, bedType.usesSplitHeadLayout {
+            return [foundationControlScope(for: side)]
+        }
         if bedType == .standard {
             return [.sharedFoundation]
         }
@@ -1549,6 +1742,45 @@ final class BLEManager: NSObject, ObservableObject {
 
     // MARK: - Commands
 
+    func commandNoteText(for commandID: String, fallback: String) -> String {
+        let trimmed = commandNotes[commandID]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? fallback : trimmed
+    }
+
+    func saveCommandNote(_ text: String, for commandID: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var updated = commandNotes
+        if trimmed.isEmpty {
+            updated.removeValue(forKey: commandID)
+        } else {
+            updated[commandID] = trimmed
+        }
+        commandNotes = updated
+    }
+
+    func sendKnownCommand(label: String, expectsResponse: Bool, frameBuilder: (UInt16) -> Data) async -> String {
+        guard await ensureConnectionReady(trigger: "send \(label)", showConnectingTitle: true) else {
+            return "Not connected"
+        }
+        guard connectionState == .connected else { return "Not connected" }
+        let frame = frameBuilder(bedAddress)
+
+        if expectsResponse {
+            let responses = await sendAndWait(frame, timeout: 2.0)
+            if let first = responses.first {
+                let hex = first.map { String(format: "%02x", $0) }.joined(separator: " ")
+                return "\(label): \(responses.count) response(s), first=\(hex)"
+            }
+            return "\(label): sent, no response"
+        }
+
+        guard let rx = rxCharacteristic, let peripheral = connectedPeripheral else {
+            return "Not connected"
+        }
+        writeFragmented(frame, to: rx, on: peripheral)
+        return "\(label): sent"
+    }
+
     func refreshStatus() async {
         guard await ensureConnectionReady(trigger: "refresh status", showConnectingTitle: true) else { return }
         await refreshStatusIfConnected()
@@ -1620,6 +1852,12 @@ final class BLEManager: NSObject, ObservableObject {
         } else {
             bedStatus.rightFirmness = Int(clamped)
         }
+        recentFirmnessSamples[side] = []
+        firmnessCandidateBySide[side] = nil
+        firmnessCandidateCountBySide[side] = 0
+        updateFirmnessCalibration(for: side) { calibration in
+            calibration.lastRequested = Int(clamped)
+        }
     }
 
     func setFirmnessBoth(left: Int, right: Int) async {
@@ -1627,8 +1865,10 @@ final class BLEManager: NSObject, ObservableObject {
             scopes: [airControlScope(for: .left), airControlScope(for: .right)],
             trigger: "changing both Sleep Numbers"
         ) {
-            await self.setFirmnessUnlocked(side: .left, value: left)
-            await self.setFirmnessUnlocked(side: .right, value: right)
+            for side in self.preferredSideOrder() {
+                guard !Task.isCancelled else { return }
+                await self.setFirmnessUnlocked(side: side, value: side == .left ? left : right)
+            }
         }
     }
 
@@ -1661,10 +1901,11 @@ final class BLEManager: NSObject, ObservableObject {
         }
 
         // Split-head: move each axis sequentially with forceIdle between each.
-        guard !Task.isCancelled else { return }
-        await moveHeadClosedLoop(side: .left, targetPercent: leftHead, maxBursts: 3)
-        guard !Task.isCancelled else { return }
-        await moveHeadClosedLoop(side: .right, targetPercent: rightHead, maxBursts: 3)
+        for side in preferredSideOrder() {
+            guard !Task.isCancelled else { return }
+            let targetPercent = side == .left ? leftHead : rightHead
+            await moveHeadClosedLoop(side: side, targetPercent: targetPercent, maxBursts: 3)
+        }
         guard !Task.isCancelled else { return }
         await moveSharedFootClosedLoop(targetPercent: max(leftFoot, rightFoot), maxBursts: 3)
     }
@@ -1809,6 +2050,7 @@ final class BLEManager: NSObject, ObservableObject {
         cancelPendingNotifyRequest()
         refreshTask?.cancel()
         refreshTask = nil
+        startManualHoldWatchdog(sessionID: sessionID)
 
         nudgeTask = Task {
             let baselinePayload = movementDetected == nil ? [] : await self.readFunc18Payload()
@@ -2123,8 +2365,97 @@ final class BLEManager: NSObject, ObservableObject {
         }
     }
 
+    private func moveFootClosedLoop(side: BedSide, targetPercent: Int, maxBursts: Int) async {
+        let clampedTarget = max(0, min(100, targetPercent))
+        let motionTitle = "Moving \(displayName(for: side)) Foot"
+        let startingFoot = currentFootPercent(for: side)
+        let delta = clampedTarget - startingFoot
+        guard abs(delta) > 2 else { return }
+        updateActiveMotion(title: motionTitle, start: startingFoot, current: startingFoot, target: clampedTarget)
+
+        let direction: NudgeDirection = delta > 0 ? .up : .down
+        let expectedRate = learnedRate(for: .foot, direction: direction, defaultRate: 4.0)
+        let leadDistance = stopLeadDistance(for: .foot, direction: direction, expectedRate: expectedRate, defaultLead: 0.9)
+        let targetFoot: UInt8 = direction == .up ? 0x64 : 0x00
+        let mcrSide = side.mcrValue
+        let targetFrame = MCRFrame.setFootTarget(bedAddr: bedAddress, side: mcrSide, foot: targetFoot)
+        let movementStart = Date()
+
+        cancelPendingNotifyRequest()
+        refreshTask?.cancel()
+        refreshTask = nil
+        await sendFoundationStartSequence(mcrSide: mcrSide, targetFrame: targetFrame)
+
+        var lastFoot = startingFoot
+        var lastMovementAt = Date()
+        var hasRetriedStart = false
+
+        for i in 0..<max(55, maxBursts * 18) {
+            guard !Task.isCancelled else {
+                await forceIdle(settle: true)
+                return
+            }
+
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled else {
+                await forceIdle(settle: true)
+                return
+            }
+
+            if let _ = await pollFoundationStatus(side: mcrSide, timeout: 2.0) {
+                let currentFoot = currentFootPercent(for: side)
+                updateActiveMotion(title: motionTitle, start: startingFoot, current: currentFoot, target: clampedTarget)
+
+                if abs(clampedTarget - currentFoot) <= 2 { break }
+                if direction == .up, currentFoot >= clampedTarget { break }
+                if direction == .down, currentFoot <= clampedTarget { break }
+                if currentFoot != startingFoot, Double(abs(clampedTarget - currentFoot)) <= leadDistance { break }
+
+                if !hasRetriedStart, i >= 1, currentFoot == startingFoot {
+                    await sendFoundationStartSequence(mcrSide: mcrSide, targetFrame: targetFrame)
+                    hasRetriedStart = true
+                }
+
+                if currentFoot != lastFoot {
+                    lastMovementAt = Date()
+                }
+                lastFoot = currentFoot
+            }
+
+            if Date().timeIntervalSince(lastMovementAt) > 1.5 {
+                if abs(clampedTarget - lastFoot) > 2 {
+                    await sendFoundationStartSequence(mcrSide: mcrSide, targetFrame: targetFrame)
+                    lastMovementAt = Date()
+                    continue
+                }
+                break
+            }
+        }
+
+        await forceIdle(settle: false)
+
+        let endingFoot = currentFootPercent(for: side)
+        let moved = abs(endingFoot - startingFoot)
+        let duration = max(Date().timeIntervalSince(movementStart), 0.15)
+        if moved > 0 {
+            updateLearnedRate(for: .foot, direction: direction, observedRate: Double(moved) / duration)
+            updateStopLeadTime(
+                for: .foot,
+                direction: direction,
+                expectedRate: expectedRate,
+                targetPercent: clampedTarget,
+                endingPercent: endingFoot,
+                defaultLead: 0.9
+            )
+        }
+    }
+
     private func currentHeadPercent(for side: BedSide) -> Int {
         side == .left ? bedStatus.leftHeadPosition : bedStatus.rightHeadPosition
+    }
+
+    private func currentFootPercent(for side: BedSide) -> Int {
+        side == .left ? bedStatus.leftFootPosition : bedStatus.rightFootPosition
     }
 
     private func displayName(for side: BedSide) -> String {
@@ -3018,6 +3349,8 @@ final class BLEManager: NSObject, ObservableObject {
         // Cancel the repeating motor command loop
         nudgeTask?.cancel()
         nudgeTask = nil
+        manualHoldWatchdogTask?.cancel()
+        manualHoldWatchdogTask = nil
         cancelPendingNotifyRequest()
         nudgeSessionID += 1
         let stopSessionID = nudgeSessionID
@@ -3061,7 +3394,36 @@ final class BLEManager: NSObject, ObservableObject {
         }
     }
 
-    func applyCustomPreset(_ preset: CustomPreset) async {
+    func applyCustomPreset(_ preset: CustomPreset, side: BedSide? = nil) async {
+        if let side {
+            await performCoordinatedControl(
+                scopes: customPresetControlScopes(preset, side: side),
+                trigger: "running preset \(preset.name)"
+            ) {
+                guard await self.ensureConnectionReady(trigger: "apply custom preset", showConnectingTitle: true) else { return }
+                guard await self.ensureFoundationControlsAvailable(trigger: "running preset \(preset.name)") else { return }
+                guard self.connectionState == .connected else { return }
+                self.suspendRefresh()
+                defer { self.resumeRefreshIfNeeded() }
+
+                let targetFirmness = side == .left ? preset.leftFirmness : preset.rightFirmness
+                await self.setFirmnessUnlocked(side: side, value: targetFirmness)
+                guard !Task.isCancelled else { return }
+
+                if self.bedType == .splitKing {
+                    let headTarget = side == .left ? preset.leftHead : preset.rightHead
+                    let footTarget = side == .left ? preset.leftFoot : preset.rightFoot
+                    await self.moveHeadClosedLoop(side: side, targetPercent: headTarget, maxBursts: 3)
+                    guard !Task.isCancelled else { return }
+                    await self.moveFootClosedLoop(side: side, targetPercent: footTarget, maxBursts: 3)
+                } else if self.bedType.usesSplitHeadLayout {
+                    let headTarget = side == .left ? preset.leftHead : preset.rightHead
+                    await self.moveHeadClosedLoop(side: side, targetPercent: headTarget, maxBursts: 3)
+                }
+            }
+            return
+        }
+
         await performCoordinatedControl(
             scopes: customPresetControlScopes(preset),
             trigger: "running preset \(preset.name)"
@@ -3155,6 +3517,22 @@ final class BLEManager: NSObject, ObservableObject {
             // and wastes 5-15 s before falling through to closed-loop anyway.
 
             let pos = self.positions(for: preset)
+
+            if let side {
+                if self.bedType == .splitKing {
+                    let headTarget = side == .left ? pos.rightHead : pos.leftHead
+                    await self.moveHeadClosedLoop(side: side, targetPercent: headTarget, maxBursts: 3)
+                    guard !Task.isCancelled else { return }
+                    await self.moveFootClosedLoop(side: side, targetPercent: pos.foot, maxBursts: 3)
+                    return
+                }
+
+                if self.bedType.usesSplitHeadLayout {
+                    let headTarget = side == .left ? pos.rightHead : pos.leftHead
+                    await self.moveHeadClosedLoop(side: side, targetPercent: headTarget, maxBursts: 3)
+                    return
+                }
+            }
 
             if self.bedType.usesSplitHeadLayout {
                 let currentPhysicalLeftHead = self.bedStatus.rightHeadPosition
@@ -3325,8 +3703,13 @@ final class BLEManager: NSObject, ObservableObject {
         cancelPendingNotifyRequest()
         nudgeTask?.cancel()
         nudgeTask = nil
+        manualHoldWatchdogTask?.cancel()
+        manualHoldWatchdogTask = nil
         nudgeSide = nil
         nudgeSavedPositions = []
+        recentFirmnessSamples.removeAll()
+        firmnessCandidateBySide.removeAll()
+        firmnessCandidateCountBySide.removeAll()
         connectedPeripheral = nil
         rxCharacteristic = nil
         txCharacteristic = nil
@@ -3374,11 +3757,17 @@ final class BLEManager: NSObject, ObservableObject {
         let result = await sendAndWait(MCRFrame.readPumpStatus(bedAddr: bedAddress), timeout: 5.0)
         for data in result {
             if let pump = MCRParser.parsePumpStatus(from: data) {
-                bedStatus.leftFirmness = pump.leftSN
-                bedStatus.rightFirmness = pump.rightSN
                 bedStatus.leftPumping = pump.leftPumping
                 bedStatus.rightPumping = pump.rightPumping
                 bedStatus.pumpOn = pump.pumpOn
+                applyDisplayedFirmness(
+                    stabilizedFirmness(raw: pump.leftSN, side: .left, pumping: pump.leftPumping),
+                    for: .left
+                )
+                applyDisplayedFirmness(
+                    stabilizedFirmness(raw: pump.rightSN, side: .right, pumping: pump.rightPumping),
+                    for: .right
+                )
                 return
             }
         }

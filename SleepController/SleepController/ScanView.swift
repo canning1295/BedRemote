@@ -75,7 +75,7 @@ struct ScanView: View {
 
                 // Saved bed reconnect
                 if ble.savedBedID != nil {
-                    Button(ble.savedBedDisplayName.isEmpty ? "Reconnect to Saved Bed" : "Reconnect to \(ble.savedBedDisplayName)") {
+                    Button(ble.storedBedDisplayName.isEmpty ? "Reconnect to Saved Bed" : "Reconnect to \(ble.storedBedDisplayName)") {
                         ble.connectToSavedBed()
                     }
                     .buttonStyle(.bordered)

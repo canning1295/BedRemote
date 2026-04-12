@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private func displayedLiftPercent(_ value: Int) -> Int {
     let clamped = max(0, min(100, value))
@@ -527,7 +528,7 @@ struct BedControlView: View {
     // MARK: - Presets Section
 
     private func presetsSection(side: BedSide?) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 12) {
             Text("Quick Presets")
                 .font(.headline)
 
@@ -544,7 +545,7 @@ struct BedControlView: View {
 
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3), spacing: 12) {
                     ForEach(ble.customPresets) { cp in
-                        CustomPresetButton(preset: cp)
+                        CustomPresetButton(preset: cp, side: side)
                     }
                 }
             }
@@ -776,6 +777,7 @@ struct PresetButton: View {
 struct CustomPresetButton: View {
     @EnvironmentObject var ble: BLEManager
     let preset: CustomPreset
+    var side: BedSide? = nil
     @State private var actionTask: Task<Void, Never>?
 
     var body: some View {
@@ -786,7 +788,7 @@ struct CustomPresetButton: View {
                 Task { await ble.cancelCurrentAction() }
             } else {
                 actionTask = Task {
-                    await ble.applyCustomPreset(preset)
+                    await ble.applyCustomPreset(preset, side: side)
                     await MainActor.run {
                         actionTask = nil
                     }
@@ -866,6 +868,371 @@ struct ActivityShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
+enum KnownCommandTransport {
+    case requestResponse
+    case writeOnly
+}
+
+struct KnownBedCommand: Identifiable {
+    let id: String
+    let label: String
+    let command: String
+    let side: String
+    let defaultDescription: String
+    let transport: KnownCommandTransport
+    let buildFrame: (UInt16) -> Data
+
+    var expectsResponse: Bool {
+        transport == .requestResponse
+    }
+
+    static func allCommands() -> [KnownBedCommand] {
+        [
+            KnownBedCommand(
+                id: "pump-force-idle-both",
+                label: "Pump Force Idle",
+                command: "0x02/2",
+                side: "both",
+                defaultDescription: "Stops pump-side activity immediately.",
+                transport: .writeOnly,
+                buildFrame: { MCRFrame.forceIdle(bedAddr: $0) }
+            ),
+            KnownBedCommand(
+                id: "foundation-force-idle-both",
+                label: "Foundation Force Idle",
+                command: "0x42/2",
+                side: "both",
+                defaultDescription: "Stops foundation motion immediately.",
+                transport: .writeOnly,
+                buildFrame: { MCRFrame.foundationForceIdle(bedAddr: $0) }
+            ),
+            KnownBedCommand(
+                id: "read-pump-status-both",
+                label: "Read Pump Status",
+                command: "0x02/18",
+                side: "both",
+                defaultDescription: "Reads pump status and current firmness-related values.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.readPumpStatus(bedAddr: $0) }
+            ),
+            KnownBedCommand(
+                id: "read-foundation-status-left",
+                label: "Read Foundation Status",
+                command: "0x42/18",
+                side: "l",
+                defaultDescription: "Reads left-side foundation status / keepalive response.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.foundationStatusKeepalive(bedAddr: $0, side: MCR.sideLeft) }
+            ),
+            KnownBedCommand(
+                id: "read-foundation-status-right",
+                label: "Read Foundation Status",
+                command: "0x42/18",
+                side: "r",
+                defaultDescription: "Reads right-side foundation status / keepalive response.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.foundationStatusKeepalive(bedAddr: $0, side: MCR.sideRight) }
+            ),
+            KnownBedCommand(
+                id: "motor-start-left",
+                label: "Motor Start",
+                command: "0x42/25 [01 01 ff]",
+                side: "l",
+                defaultDescription: "Starts left-side foundation motor. Needs a target frame and keepalive polling to sustain motion.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.motorStart(bedAddr: $0, side: MCR.sideLeft) }
+            ),
+            KnownBedCommand(
+                id: "motor-start-right",
+                label: "Motor Start",
+                command: "0x42/25 [01 01 ff]",
+                side: "r",
+                defaultDescription: "Starts right-side foundation motor. Needs a target frame and keepalive polling to sustain motion.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.motorStart(bedAddr: $0, side: MCR.sideRight) }
+            ),
+            KnownBedCommand(
+                id: "head-up-left",
+                label: "Head Target Up",
+                command: "0x42/17 [64 00 ff…]",
+                side: "l",
+                defaultDescription: "Sets left head target to full raise.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.setPositionTarget(bedAddr: $0, side: MCR.sideLeft, head: 0x64) }
+            ),
+            KnownBedCommand(
+                id: "head-down-left",
+                label: "Head Target Down",
+                command: "0x42/17 [00 00 ff…]",
+                side: "l",
+                defaultDescription: "Sets left head target to flat.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.setPositionTarget(bedAddr: $0, side: MCR.sideLeft, head: 0x00) }
+            ),
+            KnownBedCommand(
+                id: "head-up-right",
+                label: "Head Target Up",
+                command: "0x42/17 [64 00 ff…]",
+                side: "r",
+                defaultDescription: "Sets right head target to full raise.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.setPositionTarget(bedAddr: $0, side: MCR.sideRight, head: 0x64) }
+            ),
+            KnownBedCommand(
+                id: "head-down-right",
+                label: "Head Target Down",
+                command: "0x42/17 [00 00 ff…]",
+                side: "r",
+                defaultDescription: "Sets right head target to flat.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.setPositionTarget(bedAddr: $0, side: MCR.sideRight, head: 0x00) }
+            ),
+            KnownBedCommand(
+                id: "foot-up-shared",
+                label: "Foot Target Up",
+                command: "0x42/17 [ff ff 64 00 ff…]",
+                side: "both",
+                defaultDescription: "Raises the shared foot section on shared-foot beds.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.setFootTarget(bedAddr: $0, side: MCR.sideLeft, foot: 0x64) }
+            ),
+            KnownBedCommand(
+                id: "foot-down-shared",
+                label: "Foot Target Down",
+                command: "0x42/17 [ff ff 00 00 ff…]",
+                side: "both",
+                defaultDescription: "Lowers the shared foot section on shared-foot beds.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.setFootTarget(bedAddr: $0, side: MCR.sideLeft, foot: 0x00) }
+            ),
+            KnownBedCommand(
+                id: "preset-favorite-both",
+                label: "Activate Favorite",
+                command: "0x42/21 [01 00]",
+                side: "both",
+                defaultDescription: "Runs the Favorite preset on both sides.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.activatePreset(bedAddr: $0, side: MCR.sideBoth, preset: UInt8(BedPreset.favorite.rawValue)) }
+            ),
+            KnownBedCommand(
+                id: "preset-read-both",
+                label: "Activate Read",
+                command: "0x42/21 [02 00]",
+                side: "both",
+                defaultDescription: "Runs the Read preset on both sides.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.activatePreset(bedAddr: $0, side: MCR.sideBoth, preset: UInt8(BedPreset.read.rawValue)) }
+            ),
+            KnownBedCommand(
+                id: "preset-watchtv-both",
+                label: "Activate Watch TV",
+                command: "0x42/21 [03 00]",
+                side: "both",
+                defaultDescription: "Runs the Watch TV preset on both sides.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.activatePreset(bedAddr: $0, side: MCR.sideBoth, preset: UInt8(BedPreset.watchTV.rawValue)) }
+            ),
+            KnownBedCommand(
+                id: "preset-flat-left",
+                label: "Activate Flat",
+                command: "0x42/21 [04 00]",
+                side: "l",
+                defaultDescription: "Runs the per-side Flat preset on the left side.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.activatePreset(bedAddr: $0, side: MCR.sideLeft, preset: UInt8(BedPreset.flat.rawValue)) }
+            ),
+            KnownBedCommand(
+                id: "preset-flat-right",
+                label: "Activate Flat",
+                command: "0x42/21 [04 00]",
+                side: "r",
+                defaultDescription: "Runs the per-side Flat preset on the right side.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.activatePreset(bedAddr: $0, side: MCR.sideRight, preset: UInt8(BedPreset.flat.rawValue)) }
+            ),
+            KnownBedCommand(
+                id: "preset-zerog-both",
+                label: "Activate Zero G",
+                command: "0x42/21 [05 00]",
+                side: "both",
+                defaultDescription: "Runs the Zero G preset on both sides.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.activatePreset(bedAddr: $0, side: MCR.sideBoth, preset: UInt8(BedPreset.zeroG.rawValue)) }
+            ),
+            KnownBedCommand(
+                id: "preset-snore-left",
+                label: "Activate Snore",
+                command: "0x42/21 [06 00]",
+                side: "l",
+                defaultDescription: "Runs the per-side Snore preset on the left side.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.activatePreset(bedAddr: $0, side: MCR.sideLeft, preset: UInt8(BedPreset.snore.rawValue)) }
+            ),
+            KnownBedCommand(
+                id: "preset-snore-right",
+                label: "Activate Snore",
+                command: "0x42/21 [06 00]",
+                side: "r",
+                defaultDescription: "Runs the per-side Snore preset on the right side.",
+                transport: .requestResponse,
+                buildFrame: { MCRFrame.activatePreset(bedAddr: $0, side: MCR.sideRight, preset: UInt8(BedPreset.snore.rawValue)) }
+            ),
+        ]
+    }
+}
+
+struct CommandNoteEditorView: View {
+    @EnvironmentObject var ble: BLEManager
+    @Environment(\.dismiss) private var dismiss
+    let command: KnownBedCommand
+    @State private var noteText: String
+
+    init(command: KnownBedCommand, initialText: String) {
+        self.command = command
+        _noteText = State(initialValue: initialText)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                Text(command.label)
+                    .font(.headline)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(command.command)
+                    .font(.system(.footnote, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                TextEditor(text: $noteText)
+                    .padding(8)
+                    .frame(minHeight: 220)
+                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+            }
+            .padding()
+            .navigationTitle("Edit Description")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") {
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Save") {
+                        ble.saveCommandNote(noteText, for: command.id)
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct KnownCommandsView: View {
+    @EnvironmentObject var ble: BLEManager
+    @State private var editingCommand: KnownBedCommand?
+    @State private var sendStatus: String = ""
+
+    private let commands = KnownBedCommand.allCommands()
+
+    private func noteText(for command: KnownBedCommand) -> String {
+        ble.commandNoteText(for: command.id, fallback: command.defaultDescription)
+    }
+
+    private func copyTable() {
+        var lines: [String] = []
+        lines.append("| Label | Command | Side | Description |")
+        lines.append("|---|---|---|---|")
+        for command in commands {
+            let note = noteText(for: command).replacingOccurrences(of: "|", with: "\\|")
+            lines.append("| \(command.label) | \(command.command) | \(command.side) | \(note) |")
+        }
+        UIPasteboard.general.string = lines.joined(separator: "\n")
+        sendStatus = "Copied \(commands.count) command rows to the clipboard"
+    }
+
+    var body: some View {
+        ScrollView([.horizontal, .vertical]) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("Label").frame(width: 150, alignment: .leading)
+                    Text("Command").frame(width: 180, alignment: .leading)
+                    Text("Side").frame(width: 52, alignment: .leading)
+                    Text("Description").frame(width: 260, alignment: .leading)
+                    Text("Action").frame(width: 72, alignment: .leading)
+                }
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(.thinMaterial)
+
+                ForEach(commands) { command in
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(command.label)
+                            .frame(width: 150, alignment: .leading)
+                        Text(command.command)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(width: 180, alignment: .leading)
+                        Text(command.side)
+                            .frame(width: 52, alignment: .leading)
+                        Button {
+                            editingCommand = command
+                        } label: {
+                            Text(noteText(for: command))
+                                .frame(width: 260, alignment: .leading)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        Button("Send") {
+                            Task {
+                                sendStatus = await ble.sendKnownCommand(
+                                    label: command.label,
+                                    expectsResponse: command.expectsResponse,
+                                    frameBuilder: command.buildFrame
+                                )
+                            }
+                        }
+                        .frame(width: 72, alignment: .leading)
+                        .buttonStyle(.bordered)
+                    }
+                    .font(.footnote)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(.background)
+                    Divider()
+                }
+            }
+        }
+        .navigationTitle("Known Commands")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Copy Table") {
+                    copyTable()
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if !sendStatus.isEmpty {
+                Text(sendStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+                    .padding(.vertical, 10)
+                    .background(.thinMaterial)
+            }
+        }
+        .sheet(item: $editingCommand) { command in
+            CommandNoteEditorView(command: command, initialText: noteText(for: command))
+                .environmentObject(ble)
+        }
+    }
+}
+
 // MARK: - Settings Sheet
 
 struct SettingsSheet: View {
@@ -901,6 +1268,13 @@ struct SettingsSheet: View {
                     }
                 }
 
+                Section("Personal Preferences") {
+                    Picker("Your Side", selection: $ble.preferredUserSide) {
+                        Text("Left").tag(BedSide.left)
+                        Text("Right").tag(BedSide.right)
+                    }
+                }
+
                 Section("Bed Type") {
                     Picker("Type", selection: $ble.bedType) {
                         ForEach(BedType.allCases) { type in
@@ -933,6 +1307,20 @@ struct SettingsSheet: View {
                 Section("Connection") {
                     LabeledContent("BLE Name", value: ble.connectedBedName)
                     LabeledContent("MCR Address", value: String(format: "0x%04X", ble.bedAddress))
+                }
+
+                Section("Known Commands") {
+                    NavigationLink {
+                        KnownCommandsView()
+                            .environmentObject(ble)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Command Table")
+                            Text("Inspect known control commands, send them, edit notes, and copy the full table.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
 
                 Section("iCloud Sharing") {
@@ -1113,6 +1501,42 @@ struct HoldButton: View {
     let onRelease: () async -> Void
 
     @State private var isPressed = false
+    @State private var heartbeatTask: Task<Void, Never>?
+    @State private var releaseTask: Task<Void, Never>?
+
+    private func beginPress() {
+        guard !isPressed else { return }
+        isPressed = true
+        ble.noteUserInteraction()
+        releaseTask?.cancel()
+        Task { @MainActor in
+            ble.noteManualHoldHeartbeat()
+            await onPress()
+        }
+        heartbeatTask?.cancel()
+        heartbeatTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled else { break }
+                await MainActor.run {
+                    ble.noteManualHoldHeartbeat()
+                }
+            }
+        }
+    }
+
+    private func endPress() {
+        guard isPressed else { return }
+        isPressed = false
+        ble.noteUserInteraction()
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        releaseTask?.cancel()
+        releaseTask = Task { @MainActor in
+            ble.noteManualHoldHeartbeat()
+            await onRelease()
+        }
+    }
 
     var body: some View {
         VStack(spacing: prominent ? 6 : 4) {
@@ -1132,18 +1556,15 @@ struct HoldButton: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { _ in
-                        if !isPressed {
-                            isPressed = true
-                            ble.noteUserInteraction()
-                            Task { await onPress() }
-                        }
+                        beginPress()
                     }
                     .onEnded { _ in
-                        isPressed = false
-                        ble.noteUserInteraction()
-                        Task { await onRelease() }
+                        endPress()
                     }
             )
+            .onDisappear {
+                endPress()
+            }
     }
 }
 

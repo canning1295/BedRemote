@@ -102,7 +102,7 @@ enum BedPreset: Int, CaseIterable, Identifiable {
 
 // MARK: - Bed Side
 
-enum BedSide: Int, CaseIterable, Identifiable {
+enum BedSide: Int, CaseIterable, Identifiable, Codable {
     case left = 0
     case right = 1
 
